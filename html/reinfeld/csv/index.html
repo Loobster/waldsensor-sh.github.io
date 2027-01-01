@@ -36,32 +36,38 @@
 
   <script>
     document.addEventListener('DOMContentLoaded', () => {
+      const START = '2026-03'; // erster Monat mit Daten
       const csvList = document.getElementById('csv-list');
+      const [startYear, startMonth] = START.split('-').map(Number);
       const now = new Date();
-      const currentYear = now.getFullYear();
-      let currentMonth = now.getMonth() + 1; // getMonth() ist 0-basiert
-      
-      // Liste der letzten 12 Monate generieren
-      for (let i = 0; i < 12; i++) {
-        const year = currentYear;
-        const month = (currentMonth).toString().padStart(2, '0');
-        const filename = `${year}-${month}.csv`;
+      let year = now.getFullYear();
+      let month = now.getMonth() + 1; // getMonth() ist 0-basiert
+      let shownYear = null;
+      let yearList = null;
 
-        const listItem = document.createElement('li');
+      // Vom aktuellen Monat rueckwaerts bis zum Startmonat
+      while (year > startYear || (year === startYear && month >= startMonth)) {
+        if (year !== shownYear) {
+          const block = document.createElement('li');
+          const title = document.createElement('h2');
+          title.textContent = year;
+          yearList = document.createElement('ul');
+          block.append(title, yearList);
+          csvList.appendChild(block);
+          shownYear = year;
+        }
+        const ym = `${year}-${String(month).padStart(2, '0')}`;
+        const item = document.createElement('li');
         const link = document.createElement('a');
-        
-        // Link zur Datei im aktuellen Verzeichnis
-        link.href = filename;
-        link.textContent = `CSV-Datei für ${year}-${month}`;
-        
-        listItem.appendChild(link);
-        csvList.appendChild(listItem);
-        
-        // Gehe zum vorherigen Monat
-        currentMonth--;
-        if (currentMonth === 0) {
-          currentMonth = 12;
-          currentYear--;
+        link.href = `${ym}.csv`;
+        link.textContent = `CSV-Datei für ${ym}`;
+        item.appendChild(link);
+        yearList.appendChild(item);
+
+        month--;
+        if (month === 0) {
+          month = 12;
+          year--;
         }
       }
     });
