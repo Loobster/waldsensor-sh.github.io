@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Standortvergleich Waldsensor</title>
+<style>
+  body { font-family: sans-serif; background: #f9f9f9; color: #191919; margin: 2em; }
+  h1 { margin: 0 0 .8em; }
+  .karte { background: #fff; border-radius: 12px; box-shadow: 0 0 10px rgba(0,0,0,.05); padding: 1em; margin-bottom: 1.5em; }
+  .leiste { display: flex; flex-wrap: wrap; gap: .6em 1.5em; align-items: center; margin-bottom: 1.5em; }
+  select, button, input[type=date] { font: inherit; padding: .3em .6em; }
+  fieldset { border: 0; padding: 0; margin: 0; display: flex; flex-wrap: wrap; gap: .5em 1.4em; align-items: center; }
+  legend { font-weight: bold; margin-bottom: .6em; padding: 0; }
+  label.ort { display: inline-flex; align-items: center; gap: .4em; cursor: pointer; }
+  label.leer { color: #666; cursor: default; }
+  .strich { display: inline-block; width: 22px; height: 0; border-top: 3px solid; vertical-align: middle; }
+  #bild { position: relative; height: 400px; }
+  #bild svg { display: block; width: 100%; height: 100%; }
+  #bild text { font-size: 12px; fill: #666; }
+  #tipp { position: absolute; top: 0; pointer-events: none; background: #fff; border: 1px solid #ccc; border-radius: 6px; padding: .5em .7em; font-size: .85em; white-space: nowrap; display: none; box-shadow: 0 2px 8px rgba(0,0,0,.12); }
+  #tipp b { display: block; margin-bottom: .2em; }
+  .tabelle { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: right; padding: .4em .7em; border-bottom: 1px solid #eee; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; }
+  a { color: #0f5fb8; }
+  [hidden] { display: none !important; }
+  .klein { font-size: .9em; color: #666; }
+  @media (max-width: 600px) { body { margin: 1em; } h1 { font-size: 1.4em; } #bild { height: 300px; } }
+</style>
+</head>
+<body>
+<h1 id="titel">🌳 Standortvergleich</h1>
+<div id="seite" hidden>
+  <div class="leiste">
+    <label>Messgröße: <select id="groesse"></select></label>
+    <label>Zeitraum: <select id="zeitraum">
+      <option value="2">2 Tage</option>
+      <option value="7" selected>1 Woche</option>
+      <option value="monat">Ganzer Monat</option>
+    </select></label>
+    <span>
+      <button id="zurueck" aria-label="Früher">◀</button>
+      <select id="monat" aria-label="Monat"></select>
+      <label id="tagfeld">bis <input type="date" id="tag"></label>
+      <button id="vor" aria-label="Später">▶</button>
+    </span>
+  </div>
+  <div class="karte">
+    <fieldset>
+      <legend>Andere Standorte zuschalten</legend>
+      <span id="orte" style="display:contents"></span>
+      <button id="keine">Alle abwählen</button>
+    </fieldset>
+  </div>
+  <div class="karte">
+    <h3 id="bildtitel" style="margin-top:0"></h3>
+    <div id="bild"><div id="tipp"></div></div>
+  </div>
+  <div class="karte tabelle">
+    <table>
+      <thead><tr><th>Standort</th><th>Tiefster</th><th>Mittel</th><th>Höchster</th><th>Messwerte</th><th>CSV</th></tr></thead>
+      <tbody id="zahlen"></tbody>
+    </table>
+  </div>
+  <p class="klein">Uhrzeiten in deutscher Zeit. Die Daten werden alle 10 Minuten aktualisiert.</p>
+</div>
+<p id="hinweis"></p>
+
+<script>
+const NAMEN = { schachtaudorf: 'Schacht-Audorf', neumuenstertl: 'Neumünster' };
+const ZUSATZ = { se01lb: ' (Boden)', llms01: ' (Blatt)' };
+const GROESSEN = {
+  temperature: ['🌡️ Temperatur', '°C'],
+  humidity: ['💧 Luftfeuchtigkeit', '%'],
+  wind: ['💨 Wind (ADC1_V)', 'V'],
+  soil_temperature: ['🌡️ Bodentemperatur', '°C'],
+  soil_moisture: ['💧 Bodenfeuchte', '%'],
+  soil_conductivity: ['⚡ Bodenleitfähigkeit', 'µS/cm'],
+  leaf_temperature: ['🌡️ Blatttemperatur', '°C'],
+  leaf_moisture: ['💧 Blattfeuchte', '%'],
+  battery: ['🔋 Batteriespannung', 'V'],
+};
+const EIGEN = '#257de0';
+const FARBEN = ['#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17', '#6a4ce2', '#ec4647'];
+const TAG = 86400000;
+
+const $ = id => document.getElementById(id);
+const param = new URLSearchParams(location.search);
+const standort = (param.get('standort') || '').toLowerCase();
+const an = new Set((param.get('dazu') || '').split(',').filter(Boolean));
+const speicher = {};
+let sensoren = [], eigene = [], reihen = [], lauf = 0;
+
+const ortName = o => NAMEN[o] || o.charAt(0).toUpperCase() + o.slice(1);
+const name = s => ortName(s.ort) + (ZUSATZ[s.typ] || '');
+const titelVon = g => (GROESSEN[g] || [g, ''])[0];
+const einheit = g => (GROESSEN[g] || ['', ''])[1];
+const zahl = (x, n = 1) => x.toLocaleString('de-DE', { minimumFractionDigits: n, maximumFractionDigits: n });
+const stellen = g => einheit(g) === 'V' ? 2 : 1;
+const zeit = (t, o) => new Date(t).toLocaleString('de-DE', { timeZone: 'Europe/Berlin', ...o });
+const ortszeit = t => new Date(t).toLocaleString('sv-SE', { timeZone: 'Europe/Berlin' });
+const plusTage = (iso, n) => new Date(Date.parse(iso + 'T00:00:00Z') + n * TAG).toISOString().slice(0, 10);
+const heute = () => ortszeit(Date.now()).slice(0, 10);
+// Beginn eines Tages in deutscher Zeit, auch bei Sommerzeit
+function mitternacht(iso) {
+  const t = Date.parse(iso + 'T00:00:00Z');
+  return t - (Date.parse(ortszeit(t - 2 * 3600000).replace(' ', 'T') + 'Z') - (t - 2 * 3600000));
+}
+// Gewählter Zeitraum: erster Tag, letzter Tag und die nötigen Monatsdateien (UTC)
+function bereich() {
+  const z = $('zeitraum').value;
+  let a, b;
+  if (z === 'monat') {
+    a = $('monat').value + '-01';
+    b = plusTage(plusTage(a, 31).slice(0, 7) + '-01', -1);
+    if (b > heute()) b = heute();
+  } else {
+    b = $('tag').value || heute();
+    a = plusTage(b, 1 - Number(z));
+  }
+  const x0 = mitternacht(a), x1 = mitternacht(plusTage(b, 1)), monate = [];
+  for (let m = new Date(x0).toISOString().slice(0, 7); m <= new Date(x1 - 1).toISOString().slice(0, 7); m = plusTage(m + '-01', 31).slice(0, 7)) monate.push(m);
+  return { a, b, x0, x1, monate };
+}
+const monatName = m => new Date(m + '-15T12:00:00Z').toLocaleString('de-DE', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+
+function el(tag, text, attr = {}) {
+  const e = document.createElement(tag);
+  if (text != null) e.textContent = text;
+  for (const k in attr) e.setAttribute(k, attr[k]);
+  return e;
+}
+
+async function lade(s, monat) {
+  const url = `${s.pfad.replace(/^html\//, '')}/${monat}.csv`;
+  if (!speicher[url]) {
+    const r = await fetch(url, { cache: 'no-cache' });
+    if (!r.ok) throw new Error(url);
+    const z = (await r.text()).trim().split(/\r?\n/);
+    const kopf = z[0].split(',');
+    speicher[url] = z.slice(1).map(x => {
+      const w = x.split(','), p = {};
+      kopf.forEach((k, i) => { p[k] = w[i]; });
+      p.t = Date.parse(p.time.slice(0, 19).replace(' ', 'T') + 'Z');
+      return p;
+    });
+  }
+  return speicher[url];
+}
+
+function punkte(daten, g) {
+  return daten.filter(p => p[g] !== '' && p[g] != null)
+    .map(p => ({ t: p.t, y: parseFloat(p[g]) }))
+    .filter(p => Number.isFinite(p.y) && Number.isFinite(p.t) && !(g === 'battery' && p.y === 0));
+}
+
+// Farbe hängt am Standort, nicht an der Auswahl
+function farbe(s, g) {
+  if (s.ort === standort) return [EIGEN, ''];
+  const i = sensoren.filter(x => x.ort !== standort && x.spalten.includes(g)).indexOf(s);
+  return [FARBEN[i % FARBEN.length], i >= FARBEN.length ? '6 4' : ''];
+}
+
+function baueAuswahl() {
+  const g = $('groesse').value, { a, b, monate } = bereich(), ziel = $('orte');
+  ziel.replaceChildren();
+  const andere = sensoren.filter(s => s.ort !== standort && s.spalten.includes(g));
+  for (const s of andere) {
+    const da = s.monate.some(m => monate.includes(m));
+    const l = el('label', null, { class: da ? 'ort' : 'ort leer' });
+    const c = el('input', null, { type: 'checkbox' });
+    c.checked = da && an.has(s.sensor);
+    c.disabled = !da;
+    c.onchange = () => { c.checked ? an.add(s.sensor) : an.delete(s.sensor); zeige(); };
+    const [f, strich] = farbe(s, g);
+    l.append(c, el('span', null, { class: 'strich', style: `border-color:${da ? f : '#ccc'};${strich ? 'border-top-style:dashed' : ''}` }),
+      name(s) + (da ? '' : ' – keine Daten'));
+    ziel.append(l);
+  }
+  if (!andere.length) ziel.append(el('span', 'Kein anderer Standort misst diese Größe.', { class: 'klein' }));
+  const ganz = $('zeitraum').value === 'monat', i = $('monat').selectedIndex;
+  $('monat').hidden = !ganz;
+  $('tagfeld').hidden = ganz;
+  $('vor').disabled = ganz ? i <= 0 : b >= heute();
+  $('zurueck').disabled = ganz ? i >= $('monat').options.length - 1 : a <= $('tag').min;
+}
+
+async function zeige() {
+  const nr = ++lauf, g = $('groesse').value, z = $('zeitraum').value, { a, b, x0, x1, monate } = bereich();
+  const u = new URLSearchParams({ standort, groesse: g, zeitraum: z });
+  if (z === 'monat') u.set('monat', $('monat').value);
+  else if (b !== heute()) u.set('bis', b);
+  if (an.size) u.set('dazu', [...an].join(','));
+  history.replaceState(null, '', '?' + u);
+  baueAuswahl();
+  const wahl = sensoren.filter(s => s.spalten.includes(g) && s.monate.some(m => monate.includes(m)) && (s.ort === standort || an.has(s.sensor)))
+    .sort((a, b) => (b.ort === standort) - (a.ort === standort));
+  const fehler = [];
+  const neu = await Promise.all(wahl.map(async s => {
+    const [f, strich] = farbe(s, g);
+    try {
+      const dateien = monate.filter(m => s.monate.includes(m));
+      const daten = (await Promise.all(dateien.map(m => lade(s, m)))).flat().filter(p => p.t >= x0 && p.t < x1);
+      return { s, f, strich, dateien, eigen: s.ort === standort, p: punkte(daten, g) };
+    }
+    catch (e) { fehler.push(name(s)); return null; }
+  }));
+  if (nr !== lauf) return;
+  reihen = neu.filter(Boolean);
+  $('hinweis').textContent = fehler.length ? `Nicht geladen: ${fehler.join(', ')}. Bitte die Seite neu laden.` : '';
+  const datum = d => d.split('-').reverse().map(Number).join('.');
+  $('bildtitel').textContent = `${titelVon(g)} (${einheit(g)}), ${z === 'monat' ? monatName($('monat').value) : `${datum(a)} bis ${datum(b)}`}`;
+  tabelle(g);
+  zeichne();
+}
+
+function tabelle(g) {
+  const n = stellen(g);
+  $('zahlen').replaceChildren(...reihen.map(r => {
+    const z = el('tr'), erste = el('td');
+    erste.append(el('span', null, { class: 'strich', style: `border-color:${r.f};${r.strich ? 'border-top-style:dashed' : ''}` }), ' ' + name(r.s));
+    if (r.eigen) erste.style.fontWeight = 'bold';
+    const y = r.p.map(p => p.y);
+    const w = y.length ? [Math.min(...y), y.reduce((a, b) => a + b, 0) / y.length, Math.max(...y)].map(x => zahl(x, n)) : ['–', '–', '–'];
+    const d = el('td');
+    r.dateien.filter(m => m >= bereich().a.slice(0, 7)).forEach(m => d.append(' ', el('a', `${Number(m.slice(5))}/${m.slice(0, 4)}`, { href: `${r.s.pfad.replace(/^html\//, '')}/${m}.csv` })));
+    z.append(erste, ...w.map(x => el('td', x)), el('td', y.length.toLocaleString('de-DE')), d);
+    return z;
+  }));
+}
+
+let masse = null;
+function zeichne() {
+  const bild = $('bild'), tipp = $('tipp'), g = $('groesse').value, { a, b, x0, x1 } = bereich();
+  bild.querySelector('svg')?.remove();
+  tipp.style.display = 'none';
+  const B = bild.clientWidth, H = bild.clientHeight, li = 46, re = 12, ob = 10, un = 28;
+  const NS = 'http://www.w3.org/2000/svg';
+  const e = (tag, attr, text) => {
+    const x = document.createElementNS(NS, tag);
+    for (const k in attr) x.setAttribute(k, attr[k]);
+    if (text != null) x.textContent = text;
+    return x;
+  };
+  const svg = e('svg', { role: 'img', 'aria-label': $('bildtitel').textContent });
+  bild.prepend(svg);
+  const alle = reihen.flatMap(r => r.p.map(p => p.y));
+  if (!alle.length) {
+    const da = sensoren.some(s => s.ort === standort && s.spalten.includes(g));
+    svg.append(e('text', { x: B / 2, y: H / 2, 'text-anchor': 'middle' }, da ? 'Keine brauchbaren Messwerte in diesem Zeitraum.' : `${ortName(standort)} misst das nicht. Bitte oben einen Standort zuschalten.`));
+    masse = null;
+    return;
+  }
+  let lo = Math.min(...alle), hi = Math.max(...alle);
+  if (hi - lo < 1e-9) { lo -= .5; hi += .5; }
+  const roh = (hi - lo) / 5, zehn = 10 ** Math.floor(Math.log10(roh));
+  const schritt = [1, 2, 5, 10].map(k => k * zehn).find(k => k >= roh);
+  lo = Math.floor(lo / schritt) * schritt; hi = Math.ceil(hi / schritt) * schritt;
+  const X = t => li + (t - x0) / (x1 - x0) * (B - li - re);
+  const Y = y => ob + (hi - y) / (hi - lo) * (H - ob - un);
+  const ny = Math.max(0, -Math.floor(Math.log10(schritt) + 1e-9));
+  for (let i = 0; i <= Math.round((hi - lo) / schritt); i++) {
+    const y = lo + i * schritt;
+    const null0 = Math.abs(y) < schritt / 1e6;
+    svg.append(e('line', { x1: li, x2: B - re, y1: Y(y), y2: Y(y), stroke: null0 && g.includes('temperature') ? '#999' : '#e6e6e6' }),
+      e('text', { x: li - 6, y: Y(y) + 4, 'text-anchor': 'end' }, zahl(null0 ? 0 : y, ny)));
+  }
+  const marken = [], tage = Math.round((x1 - x0) / TAG), breit = B - li - re;
+  if (tage <= 2) {
+    const h = breit / tage < 220 ? 12 : 6;
+    for (let t = x0; t < x1; t += 3600000) {
+      const o = ortszeit(t);
+      if (o.slice(11, 13) === '00') marken.push([t, `${Number(o.slice(8, 10))}.${Number(o.slice(5, 7))}.`]);
+      else if (Number(o.slice(11, 13)) % h === 0) marken.push([t, o.slice(11, 16)]);
+    }
+  } else {
+    const wtag = tage <= 7 && breit / tage > 70;
+    for (let d = a, i = 0; d <= b; d = plusTage(d, 1), i++) {
+      if (i % Math.ceil(tage / (breit / 50))) continue;
+      const t = mitternacht(d);
+      marken.push([t, (wtag ? zeit(t, { weekday: 'short' }) + ' ' : '') + `${Number(d.slice(8))}.${Number(d.slice(5, 7))}.`]);
+    }
+  }
+  for (const [t, text] of marken) {
+    svg.append(e('line', { x1: X(t), x2: X(t), y1: H - un, y2: H - un + 4, stroke: '#999' }));
+    if (X(t) + 36 <= B) svg.append(e('text', { x: X(t) + 2, y: H - un + 18 }, text));
+  }
+  for (const r of [...reihen].reverse()) {
+    let weg = '', vor = null;
+    for (const p of r.p) {
+      weg += `${vor && p.t - vor <= 3 * 3600000 ? 'L' : 'M'}${X(p.t).toFixed(1)} ${Y(p.y).toFixed(1)}`;
+      vor = p.t;
+    }
+    svg.append(e('path', { d: weg, fill: 'none', stroke: r.f, 'stroke-width': r.eigen ? 2.5 : 1.5, 'stroke-dasharray': r.strich, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
+  }
+  const linie = e('line', { y1: ob, y2: H - un, stroke: '#666', visibility: 'hidden' });
+  svg.append(linie);
+  masse = { x0, x1, li, re, B, X, linie };
+}
+
+function zeigeTipp(ev) {
+  if (!masse) return;
+  const { x0, x1, li, re, B, X, linie } = masse, tipp = $('tipp'), g = $('groesse').value;
+  const px = ev.clientX - $('bild').getBoundingClientRect().left;
+  const t = x0 + (px - li) / (B - li - re) * (x1 - x0);
+  const treffer = reihen.map(r => {
+    let a = 0, b = r.p.length - 1;
+    while (b - a > 1) { const c = (a + b) >> 1; r.p[c].t < t ? a = c : b = c; }
+    const p = [r.p[a], r.p[b]].filter(Boolean).sort((u, v) => Math.abs(u.t - t) - Math.abs(v.t - t))[0];
+    return p && Math.abs(p.t - t) < 3 * 3600000 ? [r, p] : null;
+  }).filter(Boolean);
+  if (!treffer.length) return keinTipp();
+  const t0 = treffer[0][1].t;
+  linie.setAttribute('x1', X(t0)); linie.setAttribute('x2', X(t0)); linie.setAttribute('visibility', 'visible');
+  tipp.replaceChildren(el('b', zeit(t0, { weekday: 'short', day: 'numeric', month: 'numeric', hour: '2-digit', minute: '2-digit' }) + ' Uhr'),
+    ...treffer.map(([r, p]) => {
+      const d = el('div');
+      d.append(el('span', null, { class: 'strich', style: `border-color:${r.f}` }), ` ${name(r.s)}: `, el('strong', `${zahl(p.y, stellen(g))} ${einheit(g)}`));
+      return d;
+    }));
+  tipp.style.display = 'block';
+  const w = tipp.offsetWidth, x = X(t0);
+  tipp.style.left = Math.max(0, x + 14 + w > B ? x - 14 - w : x + 14) + 'px';
+}
+function keinTipp() {
+  $('tipp').style.display = 'none';
+  masse?.linie.setAttribute('visibility', 'hidden');
+}
+
+async function start() {
+  const r = await fetch('sensordaten/sensoren.json', { cache: 'no-cache' });
+  if (!r.ok) throw new Error('sensoren.json');
+  sensoren = await r.json();
+  eigene = sensoren.filter(s => s.ort === standort);
+  if (!eigene.length) {
+    $('hinweis').textContent = 'Bitte einen Standort wählen: ';
+    [...new Set(sensoren.map(s => s.ort))].forEach(o => $('hinweis').append(el('a', ortName(o), { href: '?standort=' + encodeURIComponent(o) }), ' '));
+    return;
+  }
+  const t = `Sensor ${ortName(standort)} – Standortvergleich`;
+  document.title = t;
+  $('titel').textContent = '🌳 ' + t;
+  const ordnung = Object.keys(GROESSEN), hat = l => [...new Set(l.flatMap(s => s.spalten))].sort((a, b) => (ordnung.indexOf(a) + 99) % 99 - (ordnung.indexOf(b) + 99) % 99);
+  const mein = hat(eigene), fremd = hat(sensoren).filter(g => !mein.includes(g));
+  const gruppe = (titel, l) => {
+    const o = el('optgroup', null, { label: titel });
+    l.forEach(g => o.append(el('option', titelVon(g), { value: g })));
+    return o;
+  };
+  $('groesse').append(gruppe(ortName(standort), mein));
+  if (fremd.length) $('groesse').append(gruppe('Nur an anderen Standorten', fremd));
+  const monate = [...new Set(eigene.flatMap(s => s.monate))].sort().reverse();
+  monate.forEach(m => $('monat').append(el('option', monatName(m), { value: m })));
+  if (monate.includes(param.get('monat'))) $('monat').value = param.get('monat');
+  if ([...mein, ...fremd].includes(param.get('groesse'))) $('groesse').value = param.get('groesse');
+  const tag = $('tag'), gueltig = d => /^\d{4}-\d\d-\d\d$/.test(d || '') && d >= tag.min && d <= heute();
+  tag.min = monate[monate.length - 1] + '-01';
+  tag.max = heute();
+  tag.value = gueltig(param.get('bis')) ? param.get('bis') : heute();
+  if (['2', '7', 'monat'].includes(param.get('zeitraum'))) $('zeitraum').value = param.get('zeitraum');
+  const blaettern = n => {
+    if ($('zeitraum').value === 'monat') $('monat').selectedIndex -= n;
+    else {
+      const d = plusTage(tag.value, n * Number($('zeitraum').value));
+      tag.value = d > heute() ? heute() : d < tag.min ? tag.min : d;
+    }
+    zeige();
+  };
+  $('groesse').onchange = $('monat').onchange = $('zeitraum').onchange = zeige;
+  tag.onchange = () => { if (!gueltig(tag.value)) tag.value = heute(); zeige(); };
+  $('zurueck').onclick = () => blaettern(-1);
+  $('vor').onclick = () => blaettern(1);
+  $('keine').onclick = () => { an.clear(); zeige(); };
+  $('bild').onpointermove = $('bild').onpointerdown = zeigeTipp;
+  $('bild').onpointerleave = keinTipp;
+  let warte;
+  addEventListener('resize', () => { clearTimeout(warte); warte = setTimeout(zeichne, 100); });
+  $('seite').hidden = false;
+  zeige();
+}
+start().catch(() => { $('hinweis').textContent = 'Die Sensordaten konnten nicht geladen werden. Bitte später noch einmal versuchen.'; });
+</script>
+</body>
+</html>
